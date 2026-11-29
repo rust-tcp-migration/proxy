@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use proxy::support::TokioIo;
 
-use hyper::{server::conn::http1, service::service_fn};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use rustls::ServerConfig;
+use tcp_migration::{migrate, wait_signal};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
@@ -17,6 +20,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cert_file = args.next().expect("missing certificate file argument");
     let private_key_file = args.next().expect("missing private key file argument");
 
+    let migration = args.next();
+    migrate(migration).await;
+
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let certs = CertificateDer::pem_file_iter(cert_file)
@@ -28,19 +34,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, private_key)?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"http/1.0".to_vec()];
+    config.alpn_protocols = vec![b"http/1.1".to_vec(), b"http/1.0".to_vec()];
 
-    let in_addr: SocketAddr = ([127, 0, 0, 1], 3000).into();
-    let out_addr: SocketAddr = ([127, 0, 0, 1], 8000).into();
+    let config_2 = config.clone();
 
+    tokio::task::spawn(async { wait_signal().await });
+
+    tokio::task::spawn(async { proxy_fn(3001, 8001, config_2).await });
+    proxy_fn(3000, 8000, config).await;
+
+    Ok(())
+}
+
+async fn proxy_fn(listen_port: u16, upstream_port: u16, config: ServerConfig) {
+    let listener_addr: SocketAddr = ([127, 0, 0, 1], listen_port).into();
+    let listener = TcpListener::bind(listener_addr).await.unwrap();
+    let tls_acceptor = TlsAcceptor::from(Arc::new(config));
+    let out_addr: SocketAddr = ([127, 0, 0, 1], upstream_port).into();
     let out_addr_clone = out_addr;
 
-    let listener = TcpListener::bind(in_addr).await?;
-    let tls_acceptor = TlsAcceptor::from(Arc::new(config));
-
-    println!("Listening on http://{}", in_addr);
+    println!("Listening on http://{}", listener_addr);
     println!("Proxying on http://{}", out_addr);
-
     loop {
         // This is the `Service` that will handle the connection.
         // `service_fn` is a helper to convert a function that
@@ -67,32 +81,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
                 tokio::task::spawn(async move {
-                    if let Err(err) = conn.await {
-                        println!("Connection failed: {:?}", err);
-                    }
+                    conn.await
+                        .unwrap_or_else(|err| println!("Connection failed: {:?}", err))
                 });
 
                 sender.send_request(req).await
             }
         });
 
-        let (tcp_stream, _) = listener.accept().await?;
+        let (tcp_stream, _) = listener.accept().await.unwrap();
         let tls_acceptor = tls_acceptor.clone();
 
         tokio::task::spawn(async move {
-            let tls_stream = match tls_acceptor.accept(tcp_stream).await {
-                Ok(tls_stream) => tls_stream,
-                Err(err) => {
-                    eprintln!("failed to perform handshake: {err:#}");
-                    return;
-                }
-            };
-            if let Err(err) = http1::Builder::new()
+            let tls_stream = tls_acceptor
+                .accept(tcp_stream)
+                .await
+                .unwrap_or_else(|err| panic!("Failed to perform handshake: {err:#}"));
+            http1::Builder::new()
                 .serve_connection(TokioIo::new(tls_stream), service)
                 .await
-            {
-                println!("Failed to serve the connection: {:?}", err);
-            }
+                .unwrap_or_else(|err| eprintln!("Failed to serve the connection: {err:#}"));
         });
     }
 }
