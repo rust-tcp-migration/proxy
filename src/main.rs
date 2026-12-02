@@ -50,27 +50,59 @@ struct TlsConfigs {
     relay: Arc<ServerConfig>,
 }
 
+pub const SAMPLE_CERTIFICATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sample.pem");
+pub const SAMPLE_PRIVATE_KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sample.rsa");
+
 fn configured_routes() -> Vec<Route> {
     vec![
         Route {
+            // terminate https
+            // upstream does http termination
             destination: (SHARED_IP, HTTPS_PORT).into(),
             handler: Handler::Https {
-                sni: "testserver.com",
+                sni: "secureweb.com",
             },
-            upstream: ([127, 0, 0, 1], 8080).into(),
-        },
-        Route {
-            destination: (SHARED_IP, HTTP_PORT).into(),
-            handler: Handler::Http { host: "test.com" },
             upstream: ([127, 0, 0, 1], 8000).into(),
         },
         Route {
+            // terminate http
+            // upstream does http termination
+            destination: (SHARED_IP, HTTP_PORT).into(),
+            handler: Handler::Http { host: "web.com" },
+            upstream: ([127, 0, 0, 1], 8000).into(),
+        },
+        Route {
+            // terminate nothing (raw tls)
+            // upstream does http + tls termination
+            destination: ([127, 0, 0, 4], RAW_TLS_PORT).into(),
+            handler: Handler::RelayTcp,
+            upstream: ([127, 0, 0, 1], 8443).into(),
+        },
+        Route {
+            // terminate nothing (raw tcp)
+            // upstream does http termination
+            destination: ([127, 0, 0, 5], HTTP_PORT).into(),
+            handler: Handler::RelayTcp,
+            upstream: ([127, 0, 0, 1], 8000).into(),
+        },
+        Route {
+            // terminate tls with sni
+            // upstream is tcp
             destination: (SHARED_IP, HTTPS_PORT).into(),
-            handler: Handler::TerminateTls { sni: "testtwo.com" },
+            handler: Handler::TerminateTls { sni: "tcp.com" },
+            upstream: ([127, 0, 0, 1], 8001).into(),
+        },
+        Route {
+            // tls traffic (no termination) with/without SNI
+            // upstream is tls
+            destination: ([127, 0, 0, 2], RAW_TLS_PORT).into(),
+            handler: Handler::RelayTcp,
             upstream: ([127, 0, 0, 1], 8002).into(),
         },
         Route {
-            destination: ([127, 0, 0, 2], HTTP_PORT).into(),
+            // tcp traffic (no termination)
+            // upstream is tcp
+            destination: ([127, 0, 0, 3], HTTP_PORT).into(),
             handler: Handler::RelayTcp,
             upstream: ([127, 0, 0, 1], 8001).into(),
         },
@@ -80,13 +112,12 @@ fn configured_routes() -> Vec<Route> {
 #[tokio::main]
 async fn main() -> Result<(), ProxyError> {
     let mut args = env::args().skip(1);
-    let cert_file = args.next().ok_or("missing certificate file argument")?;
-    let private_key_file = args.next().ok_or("missing private key file argument")?;
     migrate(args.next()).await;
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let certs = CertificateDer::pem_file_iter(cert_file)?.collect::<Result<Vec<_>, _>>()?;
-    let private_key = PrivateKeyDer::from_pem_file(private_key_file)?;
+    let certs =
+        CertificateDer::pem_file_iter(SAMPLE_CERTIFICATE)?.collect::<Result<Vec<_>, _>>()?;
+    let private_key = PrivateKeyDer::from_pem_file(SAMPLE_PRIVATE_KEY)?;
     let relay_tls = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, private_key)?;
@@ -125,6 +156,8 @@ async fn listen(
         let routes = Arc::clone(&routes);
         let tls = Arc::clone(&tls);
         tokio::spawn(async move {
+            let now = Instant::now();
+            println!("{:?} whatsapp my bro", now);
             if let Err(err) = route_connection(stream, &routes, &tls).await {
                 eprintln!("Connection from {peer}: {err}");
             }
