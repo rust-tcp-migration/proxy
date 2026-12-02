@@ -1,106 +1,328 @@
 use std::env;
-use std::net::SocketAddr;
+use std::error::Error;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
-use proxy::support::TokioIo;
-
+use bytes::Bytes;
+use http::header::{CONNECTION, HOST, HeaderMap, HeaderName, UPGRADE};
+use http::uri::Authority;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
+use hyper_util::rt::TokioTimer;
+use proxy::support::TokioIo;
 use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::Acceptor;
 use tcp_migration::{migrate, wait_signal};
+use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_rustls::LazyConfigAcceptor;
+
+type ProxyError = Box<dyn Error + Send + Sync>;
+type HttpBody = UnsyncBoxBody<Bytes, hyper::Error>;
+const SHARED_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const HTTP_PORT: u16 = 3080;
+const HTTPS_PORT: u16 = 3443;
+const RAW_TLS_PORT: u16 = 6697;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Route {
+    destination: SocketAddr,
+    handler: Handler,
+    upstream: SocketAddr,
+}
+
+enum Handler {
+    Https { sni: &'static str },        // http + tls handle
+    Http { host: &'static str },        // http handle
+    TerminateTls { sni: &'static str }, // tls handle
+    RelayTcp,                           // no specifier
+}
+
+struct TlsConfigs {
+    https: Arc<ServerConfig>,
+    relay: Arc<ServerConfig>,
+}
+
+fn configured_routes() -> Vec<Route> {
+    vec![
+        Route {
+            destination: (SHARED_IP, HTTPS_PORT).into(),
+            handler: Handler::Https {
+                sni: "testserver.com",
+            },
+            upstream: ([127, 0, 0, 1], 8080).into(),
+        },
+        Route {
+            destination: (SHARED_IP, HTTP_PORT).into(),
+            handler: Handler::Http { host: "test.com" },
+            upstream: ([127, 0, 0, 1], 8000).into(),
+        },
+        Route {
+            destination: (SHARED_IP, HTTPS_PORT).into(),
+            handler: Handler::TerminateTls { sni: "testtwo.com" },
+            upstream: ([127, 0, 0, 1], 8002).into(),
+        },
+        Route {
+            destination: ([127, 0, 0, 2], HTTP_PORT).into(),
+            handler: Handler::RelayTcp,
+            upstream: ([127, 0, 0, 1], 8001).into(),
+        },
+    ]
+}
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args();
-    args.next();
-    let cert_file = args.next().expect("missing certificate file argument");
-    let private_key_file = args.next().expect("missing private key file argument");
-
-    let migration = args.next();
-    migrate(migration).await;
+async fn main() -> Result<(), ProxyError> {
+    let mut args = env::args().skip(1);
+    let cert_file = args.next().ok_or("missing certificate file argument")?;
+    let private_key_file = args.next().ok_or("missing private key file argument")?;
+    migrate(args.next()).await;
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-    let certs = CertificateDer::pem_file_iter(cert_file)
-        .unwrap()
-        .map(|cert| cert.unwrap())
-        .collect();
-    let private_key = PrivateKeyDer::from_pem_file(private_key_file).unwrap();
-
-    let mut config = rustls::ServerConfig::builder()
+    let certs = CertificateDer::pem_file_iter(cert_file)?.collect::<Result<Vec<_>, _>>()?;
+    let private_key = PrivateKeyDer::from_pem_file(private_key_file)?;
+    let relay_tls = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, private_key)?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec(), b"http/1.0".to_vec()];
+    let mut https_tls = relay_tls.clone();
+    https_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls = Arc::new(TlsConfigs {
+        https: Arc::new(https_tls),
+        relay: Arc::new(relay_tls),
+    });
 
-    let config_2 = config.clone();
+    let routes = Arc::new(configured_routes());
+    let http = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HTTP_PORT)).await?;
+    let https = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HTTPS_PORT)).await?;
+    let raw_tls = TcpListener::bind((Ipv4Addr::UNSPECIFIED, RAW_TLS_PORT)).await?;
 
-    tokio::task::spawn(async { wait_signal().await });
+    tokio::spawn(async { wait_signal().await });
 
-    tokio::task::spawn(async { proxy_fn(3001, 8001, config_2).await });
-    proxy_fn(3000, 8000, config).await;
+    tokio::try_join!(
+        listen(http, Arc::clone(&routes), Arc::clone(&tls)),
+        listen(https, Arc::clone(&routes), Arc::clone(&tls)),
+        listen(raw_tls, routes, tls),
+    )?;
 
     Ok(())
 }
 
-async fn proxy_fn(listen_port: u16, upstream_port: u16, config: ServerConfig) {
-    let listener_addr: SocketAddr = ([127, 0, 0, 1], listen_port).into();
-    let listener = TcpListener::bind(listener_addr).await.unwrap();
-    let tls_acceptor = TlsAcceptor::from(Arc::new(config));
-    let out_addr: SocketAddr = ([127, 0, 0, 1], upstream_port).into();
-    let out_addr_clone = out_addr;
+async fn listen(
+    listener: TcpListener,
+    routes: Arc<Vec<Route>>,
+    tls: Arc<TlsConfigs>,
+) -> Result<(), ProxyError> {
+    println!("Listening on {}", listener.local_addr()?);
 
-    println!("Listening on http://{}", listener_addr);
-    println!("Proxying on http://{}", out_addr);
     loop {
-        // This is the `Service` that will handle the connection.
-        // `service_fn` is a helper to convert a function that
-        // returns a Response into a `Service`.
-        let service = service_fn(move |mut req| {
-            let uri_string = format!(
-                "http://{}{}",
-                out_addr_clone,
-                req.uri()
-                    .path_and_query()
-                    .map(|x| x.as_str())
-                    .unwrap_or("/")
-            );
-            let uri = uri_string.parse().unwrap();
-            *req.uri_mut() = uri;
-
-            let host = req.uri().host().expect("uri has no host");
-            let port = req.uri().port_u16().unwrap_or(80);
-            let addr = format!("{}:{}", host, port);
-
-            async move {
-                let client_stream = TcpStream::connect(addr).await.unwrap();
-                let io = TokioIo::new(client_stream);
-
-                let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-                tokio::task::spawn(async move {
-                    conn.await
-                        .unwrap_or_else(|err| println!("Connection failed: {:?}", err))
-                });
-
-                sender.send_request(req).await
+        let (stream, peer) = listener.accept().await?;
+        let routes = Arc::clone(&routes);
+        let tls = Arc::clone(&tls);
+        tokio::spawn(async move {
+            if let Err(err) = route_connection(stream, &routes, &tls).await {
+                eprintln!("Connection from {peer}: {err}");
             }
         });
-
-        let (tcp_stream, _) = listener.accept().await.unwrap();
-        let tls_acceptor = tls_acceptor.clone();
-
-        tokio::task::spawn(async move {
-            let tls_stream = tls_acceptor
-                .accept(tcp_stream)
-                .await
-                .unwrap_or_else(|err| panic!("Failed to perform handshake: {err:#}"));
-            http1::Builder::new()
-                .serve_connection(TokioIo::new(tls_stream), service)
-                .await
-                .unwrap_or_else(|err| eprintln!("Failed to serve the connection: {err:#}"));
-        });
     }
+}
+
+async fn route_connection(
+    stream: TcpStream,
+    routes: &[Route],
+    tls: &TlsConfigs,
+) -> Result<(), ProxyError> {
+    let destination = stream.local_addr()?;
+    let first = routes
+        .iter()
+        .find(|route| route.destination == destination)
+        .ok_or_else(|| format!("no route for {destination}"))?;
+
+    match first.handler {
+        Handler::RelayTcp => relay(stream, first.upstream).await,
+        Handler::Http { .. } => {
+            serve_http(stream, |host| {
+                routes.iter().find_map(|route| match route.handler {
+                    Handler::Http { host: configured }
+                        if route.destination == destination
+                            && configured.eq_ignore_ascii_case(host) =>
+                    {
+                        Some(route.upstream)
+                    }
+                    _ => None,
+                })
+            })
+            .await
+        }
+        Handler::Https { .. } | Handler::TerminateTls { .. } => {
+            serve_tls(stream, destination, routes, tls).await
+        }
+    }
+}
+
+async fn serve_tls(
+    stream: TcpStream,
+    destination: SocketAddr,
+    routes: &[Route],
+    tls: &TlsConfigs,
+) -> Result<(), ProxyError> {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let handshake = timeout_at(
+        deadline,
+        LazyConfigAcceptor::new(Acceptor::default(), stream),
+    )
+    .await??;
+    let name = handshake
+        .client_hello()
+        .server_name()
+        .ok_or("TLS route requires SNI")?
+        .to_owned();
+    let route = routes
+        .iter()
+        .filter(|route| route.destination == destination)
+        .find(|route| match route.handler {
+            Handler::Https { sni } | Handler::TerminateTls { sni } => {
+                sni.eq_ignore_ascii_case(&name)
+            }
+            _ => false,
+        })
+        .ok_or_else(|| format!("no SNI route for {name} at {destination}"))?;
+
+    if matches!(route.handler, Handler::Https { .. }) {
+        let stream = timeout_at(deadline, handshake.into_stream(Arc::clone(&tls.https))).await??;
+        serve_http(stream, |host| {
+            host.eq_ignore_ascii_case(&name).then_some(route.upstream)
+        })
+        .await
+    } else {
+        let stream = timeout_at(deadline, handshake.into_stream(Arc::clone(&tls.relay))).await??;
+        relay(stream, route.upstream).await
+    }
+}
+
+async fn relay(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    upstream: SocketAddr,
+) -> Result<(), ProxyError> {
+    let mut backend = timeout(IO_TIMEOUT, TcpStream::connect(upstream)).await??;
+    copy_bidirectional(&mut stream, &mut backend).await?;
+    Ok(())
+}
+
+async fn serve_http(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    lookup: impl Fn(&str) -> Option<SocketAddr>,
+) -> Result<(), ProxyError> {
+    let service = service_fn(|request| async {
+        Ok::<_, std::convert::Infallible>(handle_http(request, &lookup).await)
+    });
+    http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(IO_TIMEOUT)
+        .serve_connection(TokioIo::new(stream), service)
+        .await?;
+    Ok(())
+}
+
+async fn handle_http(
+    request: Request<Incoming>,
+    lookup: impl FnOnce(&str) -> Option<SocketAddr>,
+) -> Response<HttpBody> {
+    if request.method() == Method::CONNECT || request.headers().contains_key(UPGRADE) {
+        return http_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "HTTP tunnels and upgrades are unsupported",
+        );
+    }
+    let mut hosts = request.headers().get_all(HOST).iter();
+    let authority = hosts
+        .next()
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.parse::<Authority>().ok());
+    let Some(authority) = authority.filter(|_| hosts.next().is_none()) else {
+        return http_error(StatusCode::BAD_REQUEST, "Expected one valid Host header");
+    };
+    if request.uri().authority().is_some() {
+        return http_error(
+            StatusCode::BAD_REQUEST,
+            "Expected an origin-form request target",
+        );
+    }
+    let Some(upstream) = lookup(authority.host()) else {
+        return http_error(
+            StatusCode::MISDIRECTED_REQUEST,
+            "No HTTP route for this host",
+        );
+    };
+
+    match forward_http(request, upstream).await {
+        Ok(response) => response,
+        Err(err) => {
+            eprintln!("HTTP upstream {upstream}: {err}");
+            http_error(StatusCode::BAD_GATEWAY, "HTTP upstream unavailable")
+        }
+    }
+}
+
+async fn forward_http(
+    mut request: Request<Incoming>,
+    upstream: SocketAddr,
+) -> Result<Response<HttpBody>, ProxyError> {
+    let host = request.headers()[HOST].clone();
+    strip_hop_headers(request.headers_mut());
+    request.headers_mut().insert(HOST, host);
+
+    let stream = timeout(IO_TIMEOUT, TcpStream::connect(upstream)).await??;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            eprintln!("HTTP upstream {upstream}: {err}");
+        }
+    });
+
+    let mut response = sender.send_request(request).await?;
+    strip_hop_headers(response.headers_mut());
+    Ok(response.map(BodyExt::boxed_unsync))
+}
+
+fn strip_hop_headers(headers: &mut HeaderMap) {
+    let named_headers: Vec<_> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| name.trim().parse::<HeaderName>().ok())
+        .collect();
+    for header in named_headers {
+        headers.remove(header);
+    }
+    for header in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(header);
+    }
+}
+
+fn http_error(status: StatusCode, message: &'static str) -> Response<HttpBody> {
+    let mut response = Response::new(
+        Full::new(Bytes::from_static(message.as_bytes()))
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    *response.status_mut() = status;
+    response
 }
