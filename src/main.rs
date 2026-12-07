@@ -1,6 +1,7 @@
 use std::env;
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::Acceptor;
-use tcp_migration::{migrate, wait_signal};
+use tcp_migration::{StreamPair, StreamPairStore, create_stream_store, migrate, wait_signal};
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -112,7 +113,20 @@ fn configured_routes() -> Vec<Route> {
 #[tokio::main]
 async fn main() -> Result<(), ProxyError> {
     let mut args = env::args().skip(1);
-    migrate(args.next()).await;
+    let migration = args.next().unwrap_or(String::from("NONE")).eq("--migrate");
+    let fds: Vec<RawFd>;
+
+    if migration {
+        println!("[TCP_MIGRATION] Running a migration!");
+        fds = migrate().await;
+        println!("{:?}", fds);
+
+        let stream: std::net::TcpStream;
+        unsafe {
+            stream = std::net::TcpStream::from_raw_fd(fds[0]);
+        }
+        let stream = tokio::net::TcpStream::from_std(stream);
+    }
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certs =
@@ -133,12 +147,19 @@ async fn main() -> Result<(), ProxyError> {
     let https = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HTTPS_PORT)).await?;
     let raw_tls = TcpListener::bind((Ipv4Addr::UNSPECIFIED, RAW_TLS_PORT)).await?;
 
-    tokio::spawn(async { wait_signal().await });
+    let stream_store: StreamPairStore = create_stream_store();
+
+    let ss = Arc::clone(&stream_store);
+    tokio::spawn(async move { wait_signal(ss).await });
+
+    let store_one = Arc::clone(&stream_store);
+    let store_two = Arc::clone(&stream_store);
+    let store_three = Arc::clone(&stream_store);
 
     tokio::try_join!(
-        listen(http, Arc::clone(&routes), Arc::clone(&tls)),
-        listen(https, Arc::clone(&routes), Arc::clone(&tls)),
-        listen(raw_tls, routes, tls),
+        listen(http, Arc::clone(&routes), Arc::clone(&tls), store_one),
+        listen(https, Arc::clone(&routes), Arc::clone(&tls), store_two),
+        listen(raw_tls, routes, tls, store_three),
     )?;
 
     Ok(())
@@ -148,6 +169,7 @@ async fn listen(
     listener: TcpListener,
     routes: Arc<Vec<Route>>,
     tls: Arc<TlsConfigs>,
+    stream_store: StreamPairStore,
 ) -> Result<(), ProxyError> {
     println!("Listening on {}", listener.local_addr()?);
 
@@ -155,10 +177,11 @@ async fn listen(
         let (stream, peer) = listener.accept().await?;
         let routes = Arc::clone(&routes);
         let tls = Arc::clone(&tls);
+        let store = Arc::clone(&stream_store);
         tokio::spawn(async move {
             let now = Instant::now();
-            println!("{:?} whatsapp my bro", now);
-            if let Err(err) = route_connection(stream, &routes, &tls).await {
+            println!("{:?} a request was proxied", now);
+            if let Err(err) = route_connection(stream, &routes, &tls, store).await {
                 eprintln!("Connection from {peer}: {err}");
             }
         });
@@ -169,6 +192,7 @@ async fn route_connection(
     stream: TcpStream,
     routes: &[Route],
     tls: &TlsConfigs,
+    stream_store: StreamPairStore,
 ) -> Result<(), ProxyError> {
     let destination = stream.local_addr()?;
     let first = routes
@@ -177,7 +201,7 @@ async fn route_connection(
         .ok_or_else(|| format!("no route for {destination}"))?;
 
     match first.handler {
-        Handler::RelayTcp => relay(stream, first.upstream).await,
+        Handler::RelayTcp => relay(stream.as_raw_fd(), stream, first.upstream, stream_store).await,
         Handler::Http { .. } => {
             serve_http(stream, |host| {
                 routes.iter().find_map(|route| match route.handler {
@@ -193,7 +217,7 @@ async fn route_connection(
             .await
         }
         Handler::Https { .. } | Handler::TerminateTls { .. } => {
-            serve_tls(stream, destination, routes, tls).await
+            serve_tls(stream, destination, routes, tls, stream_store).await
         }
     }
 }
@@ -203,6 +227,7 @@ async fn serve_tls(
     destination: SocketAddr,
     routes: &[Route],
     tls: &TlsConfigs,
+    stream_store: StreamPairStore,
 ) -> Result<(), ProxyError> {
     let deadline = Instant::now() + IO_TIMEOUT;
     let handshake = timeout_at(
@@ -234,15 +259,25 @@ async fn serve_tls(
         .await
     } else {
         let stream = timeout_at(deadline, handshake.into_stream(Arc::clone(&tls.relay))).await??;
-        relay(stream, route.upstream).await
+        relay(stream.as_raw_fd(), stream, route.upstream, stream_store).await
     }
 }
 
 async fn relay(
+    stream_fd: RawFd,
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     upstream: SocketAddr,
+    stream_store: StreamPairStore,
 ) -> Result<(), ProxyError> {
     let mut backend = timeout(IO_TIMEOUT, TcpStream::connect(upstream)).await??;
+    {
+        let mut store = stream_store.lock().unwrap();
+        let stream_pair = StreamPair {
+            upstream: backend.as_raw_fd(),
+            downstream: stream_fd,
+        };
+        store.push(stream_pair);
+    }
     copy_bidirectional(&mut stream, &mut backend).await?;
     Ok(())
 }
