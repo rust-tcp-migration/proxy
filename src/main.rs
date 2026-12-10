@@ -2,6 +2,7 @@ use core::panic;
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::process::exit;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, io};
@@ -119,18 +120,18 @@ fn configured_routes() -> Vec<Route> {
 async fn main() -> Result<(), ProxyError> {
     let mut args = env::args().skip(1);
     let migration = args.next().unwrap_or(String::from("NONE")).eq("--migrate");
-    let fds: Vec<RawFd>;
 
     if migration {
         println!("[TCP_MIGRATION] Running a migration!");
-        fds = migrate().await;
-        println!("{:?}", fds);
-
-        let stream: std::net::TcpStream;
-        unsafe {
-            stream = std::net::TcpStream::from_raw_fd(fds[0]);
+        migrate().await;
+        let snapshots = Store::get_snapshots();
+        for snapshot in snapshots.iter() {
+            let snapshot = snapshot.to_owned();
+            tokio::spawn(async move {
+                println!("This one is being finished");
+                let _res = finish_tcp(snapshot).await;
+            });
         }
-        let stream = tokio::net::TcpStream::from_std(stream);
     }
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -152,8 +153,9 @@ async fn main() -> Result<(), ProxyError> {
     let https = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HTTPS_PORT)).await?;
     let raw_tls = TcpListener::bind((Ipv4Addr::UNSPECIFIED, RAW_TLS_PORT)).await?;
 
-    tokio::spawn(async move {
+    let _res = tokio::spawn(async move {
         let _ = wait_signal().await;
+        exit(0);
     });
 
     tokio::try_join!(
@@ -270,6 +272,32 @@ async fn serve_tls(
     }
 }
 
+async fn finish_tcp(snapshot: Snapshot) {
+    let downstream = snapshot.stream_pair.downstream;
+    let upstream = snapshot.stream_pair.upstream;
+    let upstream_tcp: std::net::TcpStream;
+    let downstream_tcp: std::net::TcpStream;
+
+    unsafe {
+        downstream_tcp = std::net::TcpStream::from_raw_fd(downstream);
+        upstream_tcp = std::net::TcpStream::from_raw_fd(upstream);
+    }
+
+    let downstream_tcp = TcpStream::from_std(downstream_tcp).unwrap();
+    let upstream_tcp = TcpStream::from_std(upstream_tcp).unwrap();
+    let (client_read, client_write) = split(downstream_tcp);
+    let (server_read, server_write) = split(upstream_tcp);
+
+    let data = snapshot.data;
+    let mut client_buf = [0_u8; 4096];
+    let mut server_buf = [0_u8; 4096];
+
+    let _res = tokio::try_join!(
+        forward(&mut client_buf, client_read, server_write),
+        forward(&mut server_buf, server_read, client_write),
+    );
+}
+
 async fn relay(
     stream_fd: RawFd,
     stream: impl AsyncRead + AsyncWrite + Unpin,
@@ -301,11 +329,19 @@ async fn relay(
         Store::modify(snapshot_id, |snapshot| {
             snapshot.data = data;
         });
+
+        let mut rx = LibSignal::sub();
+        match rx.try_recv() {
+            Ok(LibCommand::StopConnections) => {
+                return Ok(());
+            }
+            _ => eprintln!("error"),
+        };
     } else if res.0 == ForwardResult::Close && res.1 == ForwardResult::Close {
         println!("The connection was closed. Bye!");
-        match Store::remove(snapshot_id) { 
+        match Store::remove(snapshot_id) {
             Some(_) => println!("Sucessfully removed"),
-            None => panic!("This should not happen")
+            None => panic!("This should not happen"),
         };
     } else {
         panic!("This should not happen");
@@ -348,6 +384,8 @@ where
         }
 
         let chunk = &mut buf[..n];
+        let data = String::from_utf8(chunk.to_vec()).unwrap();
+        print!("The following data passed through the proxy: {}", data);
         writer.write_all(chunk).await?;
         writer.flush().await?;
     }
