@@ -1,3 +1,4 @@
+use core::panic;
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -20,17 +21,17 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::Acceptor;
 use tcp_migration::{
-    LibCommand, SnapshotStore, StreamPair, StreamPairStore, create_stream_store, migrate, new_snapshot_store, wait_signal,
+    LibCommand, LibSignal, SignalT, Snapshot, Store, StoreT, StreamPair, migrate, wait_signal,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
+
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast::Receiver;
-use tokio::sync::{broadcast, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::LazyConfigAcceptor;
 
 type ProxyError = Box<dyn Error + Send + Sync>;
 type HttpBody = UnsyncBoxBody<Bytes, hyper::Error>;
+
 const SHARED_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const HTTP_PORT: u16 = 3080;
 const HTTPS_PORT: u16 = 3443;
@@ -151,38 +152,27 @@ async fn main() -> Result<(), ProxyError> {
     let https = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HTTPS_PORT)).await?;
     let raw_tls = TcpListener::bind((Ipv4Addr::UNSPECIFIED, RAW_TLS_PORT)).await?;
 
-    let stream_store: StreamPairStore = create_stream_store();
-    let snapshot_store: SnapshotStore = new_snapshot_store();
-    let store_one = Arc::clone(&stream_store);
-    let store_two = Arc::clone(&stream_store);
-    let store_three = Arc::clone(&stream_store);
-
-    let (tx, mut rx) = broadcast::channel(1);
-    let mut rx1 = tx.subscribe();
-    let mut rx2 = tx.subscribe();
-    let mut rx3 = tx.subscribe();
-
     tokio::spawn(async move {
-        let _ = wait_signal(tx, stream_store).await;
+        let _ = wait_signal().await;
     });
 
     tokio::try_join!(
-        listen(rx1, http, Arc::clone(&routes), Arc::clone(&tls), store_one),
-        listen(rx2, https, Arc::clone(&routes), Arc::clone(&tls), store_two),
-        listen(rx3, raw_tls, routes, tls, store_three),
+        listen(http, Arc::clone(&routes), Arc::clone(&tls)),
+        listen(https, Arc::clone(&routes), Arc::clone(&tls)),
+        listen(raw_tls, routes, tls),
     )?;
 
     Ok(())
 }
 
 async fn listen(
-    mut rx: Receiver<LibCommand>,
     listener: TcpListener,
     routes: Arc<Vec<Route>>,
     tls: Arc<TlsConfigs>,
-    stream_store: StreamPairStore,
 ) -> Result<(), ProxyError> {
     println!("Listening on {}", listener.local_addr()?);
+
+    let mut rx = LibSignal::sub();
 
     loop {
         match rx.try_recv() {
@@ -198,12 +188,10 @@ async fn listen(
         let (stream, peer) = listener.accept().await?;
         let routes = Arc::clone(&routes);
         let tls = Arc::clone(&tls);
-        let store = Arc::clone(&stream_store);
-        let rx_copy = rx.resubscribe();
         tokio::spawn(async move {
             let now = Instant::now();
             println!("{:?} a request was proxied", now);
-            if let Err(err) = route_connection(rx_copy, stream, &routes, &tls, store).await {
+            if let Err(err) = route_connection(stream, &routes, &tls).await {
                 eprintln!("Connection from {peer}: {err}");
             }
         });
@@ -211,11 +199,9 @@ async fn listen(
 }
 
 async fn route_connection(
-    mut rx: Receiver<LibCommand>,
     stream: TcpStream,
     routes: &[Route],
     tls: &TlsConfigs,
-    stream_store: StreamPairStore,
 ) -> Result<(), ProxyError> {
     let destination = stream.local_addr()?;
     let first = routes
@@ -224,9 +210,7 @@ async fn route_connection(
         .ok_or_else(|| format!("no route for {destination}"))?;
 
     match first.handler {
-        Handler::RelayTcp => {
-            relay(rx, stream.as_raw_fd(), stream, first.upstream, stream_store).await
-        }
+        Handler::RelayTcp => relay(stream.as_raw_fd(), stream, first.upstream).await,
         Handler::Http { .. } => {
             serve_http(stream, |host| {
                 routes.iter().find_map(|route| match route.handler {
@@ -242,18 +226,16 @@ async fn route_connection(
             .await
         }
         Handler::Https { .. } | Handler::TerminateTls { .. } => {
-            serve_tls(rx, stream, destination, routes, tls, stream_store).await
+            serve_tls(stream, destination, routes, tls).await
         }
     }
 }
 
 async fn serve_tls(
-    mut rx: Receiver<LibCommand>,
     stream: TcpStream,
     destination: SocketAddr,
     routes: &[Route],
     tls: &TlsConfigs,
-    stream_store: StreamPairStore,
 ) -> Result<(), ProxyError> {
     let deadline = Instant::now() + IO_TIMEOUT;
     let handshake = timeout_at(
@@ -284,26 +266,22 @@ async fn serve_tls(
         })
         .await
     } else {
-        relay(rx, stream.as_raw_fd(), stream, route.upstream, stream_store).await
+        relay(stream.as_raw_fd(), stream, route.upstream).await
     }
 }
 
 async fn relay(
-    rx: Receiver<LibCommand>,
     stream_fd: RawFd,
     stream: impl AsyncRead + AsyncWrite + Unpin,
     upstream: SocketAddr,
-    stream_store: StreamPairStore,
 ) -> Result<(), ProxyError> {
     let backend = timeout(IO_TIMEOUT, TcpStream::connect(upstream)).await??;
-    {
-        let mut store = stream_store.lock().unwrap();
-        let stream_pair = StreamPair {
-            upstream: backend.as_raw_fd(),
-            downstream: stream_fd,
-        };
-        store.push(stream_pair);
-    }
+
+    let stream_pair = StreamPair::new(stream_fd, backend.as_raw_fd());
+    let snapshot = Snapshot::new(1, stream_pair, [0_u8].to_vec());
+    let snapshot_id = snapshot.id;
+
+    let _ = Store::add(snapshot);
 
     let (client_read, client_write) = split(stream);
     let (server_read, server_write) = split(backend);
@@ -312,12 +290,23 @@ async fn relay(
     let mut server_buf = [0_u8; 4096];
 
     let res = tokio::try_join!(
-        forward(rx.resubscribe(), &mut client_buf, client_read, server_write),
-        forward(rx.resubscribe(), &mut server_buf, server_read, client_write),
+        forward(&mut client_buf, client_read, server_write),
+        forward(&mut server_buf, server_read, client_write),
     )?;
 
-    if res.0 == 1 && res.1 == 1 {
-    } else if res.0 == 0 && res.1 == 0 {
+    if res.0 == ForwardResult::Migrate && res.1 == ForwardResult::Migrate {
+        let mut data: Vec<u8> = vec![];
+        data.extend_from_slice(&client_buf);
+        data.extend_from_slice(&server_buf);
+        Store::modify(snapshot_id, |snapshot| {
+            snapshot.data = data;
+        });
+    } else if res.0 == ForwardResult::Close && res.1 == ForwardResult::Close {
+        println!("The connection was closed. Bye!");
+        match Store::remove(snapshot_id) { 
+            Some(_) => println!("Sucessfully removed"),
+            None => panic!("This should not happen")
+        };
     } else {
         panic!("This should not happen");
     }
@@ -325,21 +314,28 @@ async fn relay(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ForwardResult {
+    Close = 0,
+    Migrate = 1,
+}
+
 async fn forward<R, W>(
-    mut rx: Receiver<LibCommand>,
     buf: &mut [u8; 4096],
     mut reader: R,
     mut writer: W,
-) -> io::Result<u8>
+) -> io::Result<ForwardResult>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut rx = LibSignal::sub();
     loop {
         match rx.try_recv() {
             Ok(val) => {
                 if val == LibCommand::StopListen {
-                    return Ok(1);
+                    return Ok(ForwardResult::Migrate);
                 }
             }
             _ => {}
@@ -348,7 +344,7 @@ where
         let n = reader.read(buf).await?;
 
         if n == 0 {
-            return writer.shutdown().await.map(|()| 0);
+            return writer.shutdown().await.map(|()| ForwardResult::Close);
         }
 
         let chunk = &mut buf[..n];
